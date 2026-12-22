@@ -1,0 +1,89 @@
+"""Read COCO and Datumaro exports from JSON files or zip archives."""
+from __future__ import annotations
+
+import json
+import os
+import zipfile
+from dataclasses import dataclass
+from typing import Any, Dict, Iterator, List, Sequence, Tuple
+
+
+class InputError(Exception):
+    """An input could not be read as the expected kind of export."""
+
+
+@dataclass
+class Part:
+    """One JSON document of an export, such as train/_annotations.coco.json."""
+
+    name: str
+    data: Dict[str, Any]
+
+
+def is_coco(doc: object) -> bool:
+    return isinstance(doc, dict) and "images" in doc and "annotations" in doc
+
+
+def is_datumaro(doc: object) -> bool:
+    return (
+        isinstance(doc, dict)
+        and isinstance(doc.get("items"), list)
+        and isinstance(doc.get("categories"), dict)
+    )
+
+
+def _parse(raw: bytes, name: str) -> object:
+    try:
+        return json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InputError(f"{name}: not valid UTF-8 JSON ({exc})") from None
+
+
+def _documents(path: str) -> Iterator[Tuple[str, object]]:
+    """Yield (name, parsed JSON) for a .json file, or for each .json member of a zip."""
+    if not os.path.isfile(path):
+        raise InputError(f"{path}: no such file")
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as archive:
+            for member in sorted(archive.namelist()):
+                if member.lower().endswith(".json"):
+                    name = f"{os.path.basename(path)}:{member}"
+                    yield name, _parse(archive.read(member), name)
+    else:
+        with open(path, "rb") as handle:
+            yield path, _parse(handle.read(), path)
+
+
+def _check_distinct(paths: Sequence[str]) -> None:
+    seen = set()
+    for path in paths:
+        key = os.path.normcase(os.path.abspath(path))
+        if key in seen:
+            raise InputError(f"{path}: given twice")
+        seen.add(key)
+
+
+def load_coco(paths: Sequence[str]) -> List[Part]:
+    """Every COCO document in the given files; all of them are treated as one export."""
+    _check_distinct(paths)
+    parts: List[Part] = []
+    for path in paths:
+        found = [Part(name, doc) for name, doc in _documents(path) if is_coco(doc)]
+        if not found:
+            raise InputError(
+                f"{path}: no COCO JSON found (a COCO document is an object with "
+                "'images' and 'annotations')"
+            )
+        parts.extend(found)
+    return parts
+
+
+def load_datumaro(path: str) -> List[Part]:
+    """Every Datumaro document in a .json file or zip, such as annotations/default.json."""
+    found = [Part(name, doc) for name, doc in _documents(path) if is_datumaro(doc)]
+    if not found:
+        raise InputError(
+            f"{path}: no Datumaro JSON found (a Datumaro document is an object with "
+            "an 'items' list and a 'categories' object)"
+        )
+    return found

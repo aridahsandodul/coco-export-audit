@@ -1,0 +1,102 @@
+{
+  "info": {},
+  "categories": {
+    "label": {
+      "labels": [
+        {
+          "name": "fish_bbox",
+          "parent": "",
+          "attributes": []
+        },
+        {
+          "name": "fish_polygon",
+          "parent": "",
+          "attributes": []
+        },
+        {
+          "name": "fish_mask",
+          "parent": "",
+          "attributes": []
+        }
+      ],
+      "attributes": []
+    }
+  },
+  "items": [
+    {
+      "id": "a",
+      "annotations": [
+        {
+          "id": 0,
+          "type": "bbox",
+          "attributes": {},
+          "group": 0,
+          "label_id": 0,
+          "z_order": 0,
+          "bbox": [
+            10,
+            10,
+            30,
+            20
+          ]
+        },
+        {
+          "id": 0,
+          "type": "polygon",
+          "attributes": {},
+          "group": 0,
+          "label_id": 1,
+          "z_order": 0,
+          "points": [
+            50,
+            20,
+            90,
+            20,
+            50,
+            50
+          ]
+        }
+      ],
+      "attr": {
+        "frame": 0
+      },
+      "image": {
+        "path": "a.jpg",
+        "size": [
+          80,
+          100
+        ]
+      }
+    },
+    {
+      "id": "b",
+      "annotations": [
+        {
+          "id": 0,
+          "type": "mask",
+          "attributes": {},
+          "group": 0,
+          "label_id": 2,
+          "z_order": 0,
+          "rle": {
+            "counts": "Q52^2000_]7",
+            "size": [
+              80,
+              100
+            ]
+          }
+        }
+      ],
+      "attr": {
+        "frame": 1
+      },
+      "image": {
+        "path": "b.jpg",
+        "size": [
+          80,
+          100
+        ]
+      }
+    }
+  ]
+}
