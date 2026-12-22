@@ -4,20 +4,9 @@ from __future__ import annotations
 import json
 import os
 import zipfile
-import zlib
+from collections import Counter
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Sequence, Tuple
-
-# What reading a damaged, encrypted or unreadable zip can raise.
-ZIP_ERRORS = (
-    zipfile.BadZipFile,
-    zipfile.LargeZipFile,
-    zlib.error,
-    EOFError,
-    NotImplementedError,
-    RuntimeError,
-    OSError,
-)
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 
 class InputError(Exception):
@@ -55,17 +44,45 @@ def _parse(raw: bytes, name: str) -> object:
         raise InputError(f"{name}: cannot be read ({exc})") from None
 
 
+def _is_macos_copy(member: str) -> bool:
+    """A file macOS adds to a zip: one in a __MACOSX folder, or one whose name starts with "._"."""
+    *folders, name = member.split("/")
+    return "__MACOSX" in folders or name.startswith("._")
+
+
+def _unreadable(path: str, exc: Exception, member: Optional[str] = None) -> InputError:
+    reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+    where = f"{member}: " if member else ""
+    return InputError(f"{path}: the zip cannot be read ({where}{reason})")
+
+
 def _read_zip(path: str) -> List[Tuple[str, bytes]]:
-    """(member name, bytes) for each .json member of a zip, in name order."""
+    """(member name, bytes) for each .json member of a zip, in name order, leaving out
+    the copies that macOS adds. The zip module and its decompressors raise many kinds
+    of error, and each of them means the zip cannot be read."""
     try:
-        with zipfile.ZipFile(path) as archive:
-            return [
-                (member, archive.read(member))
-                for member in sorted(archive.namelist())
-                if member.lower().endswith(".json")
-            ]
-    except ZIP_ERRORS as exc:
-        raise InputError(f"{path}: the zip cannot be read ({exc})") from None
+        archive = zipfile.ZipFile(path)
+    except Exception as exc:
+        raise _unreadable(path, exc) from None
+    with archive:
+        names = [
+            member
+            for member in archive.namelist()
+            if member.lower().endswith(".json") and not _is_macos_copy(member)
+        ]
+        repeated = sorted(member for member, n in Counter(names).items() if n > 1)
+        if repeated:
+            raise InputError(
+                f"{path}: the zip holds {names.count(repeated[0])} files named '{repeated[0]}', "
+                "and which one is meant cannot be told"
+            )
+        members = []
+        for member in sorted(names):
+            try:
+                members.append((member, archive.read(member)))
+            except Exception as exc:
+                raise _unreadable(path, exc, member) from None
+    return members
 
 
 def _documents(path: str) -> Iterator[Tuple[str, object]]:

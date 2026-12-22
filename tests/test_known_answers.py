@@ -6,14 +6,20 @@ Each test also checks that nothing else is reported, so the clean records in
 the same files are the other half of the test.
 """
 import contextlib
+import errno
 import hashlib
 import io
 import json
 import os
+import re
+import shlex
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import unittest.mock
+import warnings
 import zipfile
 from collections import Counter
 
@@ -22,6 +28,7 @@ from coco_audit.checks import audit
 from coco_audit.crosscheck import crosscheck
 from coco_audit.load import load_coco, load_datumaro
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 CVAT_COCO = os.path.join(FIXTURES, "fish_cvat", "instances_default.json")
 CVAT_DATUMARO = os.path.join(FIXTURES, "fish_cvat", "default.json")
@@ -35,7 +42,9 @@ SHA256 = {
     "fish_roboflow/train/_annotations.coco.json": "b55a0946df4520350afe5ba40f02abbc762b04b181fe84f484921c6dac265f05",
     "fish_roboflow/valid/_annotations.coco.json": "b4f24cd3236e8d4b97eca4e197db1eec01dcd88f7b9d51f60e3720840587b793",
 }
-KEYPOINT_CATEGORIES = [(5, "fish_keypoint"), (6, "snout"), (7, "eye"), (8, "dorsal_origin"), (9, "pelvic_origin"), (10, "tail_fork")]
+KEYPOINT_CATEGORIES = [
+    (5, "fish_keypoint"), (6, "snout"), (7, "eye"), (8, "dorsal_origin"), (9, "pelvic_origin"), (10, "tail_fork")
+]
 
 
 def split_of(finding):
@@ -149,6 +158,24 @@ class ZipInput(unittest.TestCase):
             self.assertEqual(summary, file_summary)
             self.assertEqual((len(findings), len(cross)), (6, 2))
 
+    def test_files_macos_adds_to_a_zip_are_not_read(self):
+        apple_double = b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        " + b"\x00" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "macos.zip")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.write(CLEAN_COCO, "annotations/instances_default.json")
+                archive.writestr("__MACOSX/annotations/._instances_default.json", apple_double)
+                archive.writestr("annotations/._instances_default.json", apple_double)
+            names = [part.name for part in load_coco([path])]
+            self.assertEqual(names, ["macos.zip:annotations/instances_default.json"])
+
+    def test_json_files_are_read_whatever_the_case_of_their_extension(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "upper.zip")
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.write(CLEAN_COCO, "ANN.JSON")
+            self.assertEqual([part.name for part in load_coco([path])], ["upper.zip:ANN.JSON"])
+
 
 class CommandLine(unittest.TestCase):
     def run_cli(self, *args):
@@ -194,20 +221,146 @@ class CommandLine(unittest.TestCase):
                     handle.write(data)
                 return path
 
+            def zipped(members, compression=zipfile.ZIP_STORED):
+                stored = io.BytesIO()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")  # the zip module warns about a repeated name
+                    with zipfile.ZipFile(stored, "w", compression=compression) as archive:
+                        for member, text in members:
+                            archive.writestr(member, text)
+                return bytearray(stored.getvalue())
+
+            empty = '{"images": [], "annotations": [], "categories": []}'
             nested = write("nested.json", b'{"images": ' + b"[" * 100000 + b"]" * 100000 + b', "annotations": []}')
-            cases = [(nested, "nested too deeply to read")]
+            cases = [
+                (write("cut.json", b'{"images": ['), "not valid UTF-8 JSON"),
+                (write("latin1.json", '{"images": [], "annotations": [], "info": "caf\xe9"}'.encode("latin-1")),
+                 "not valid UTF-8 JSON"),
+                (nested, "nested too deeply to read"),
+            ]
             if hasattr(sys, "get_int_max_str_digits"):  # Pythons that refuse integers of over 4300 digits
                 long_number = write("long.json", b'{"images": [], "annotations": [], "info": ' + b"9" * 5000 + b"}")
                 cases.append((long_number, "cannot be read"))
-            stored = io.BytesIO()
-            with zipfile.ZipFile(stored, "w") as archive:
-                archive.writestr("a.json", '{"images": [], "annotations": [], "categories": []}')
-            broken_zip = write("broken.zip", stored.getvalue().replace(b'"categories"', b'"categorieZ"'))
-            cases.append((broken_zip, "the zip cannot be read"))
+
+            # A member whose data no longer matches its checksum.
+            data = zipped([("a.json", empty)]).replace(b'"categories"', b'"categorieZ"')
+            cases.append((write("crc.zip", data), "the zip cannot be read (a.json: BadZipFile: Bad CRC-32"))
+            # A member name marked as UTF-8 that is not UTF-8.
+            data = zipped([("ab.json", empty)])
+            for signature, flags_at, name_at in ((b"PK\x03\x04", 6, 30), (b"PK\x01\x02", 8, 46)):
+                at = data.find(signature)
+                flags = int.from_bytes(data[at + flags_at:at + flags_at + 2], "little") | 0x800
+                data[at + flags_at:at + flags_at + 2] = flags.to_bytes(2, "little")
+                data[at + name_at:at + name_at + 7] = b"\xff\xfe.json"
+            cases.append((write("name.zip", data), "the zip cannot be read (UnicodeDecodeError: "))
+            # Two members of one name.
+            data = zipped([("ann.json", empty), ("ann.json", empty)])
+            cases.append((write("twice.zip", data), "the zip holds 2 files named 'ann.json'"))
+            try:
+                import lzma  # noqa: F401  (some Python builds have no LZMA)
+            except ImportError:
+                pass
+            else:
+                # An LZMA member with damaged properties, and one with a damaged stream.
+                with open(CLEAN_COCO, encoding="utf-8") as handle:
+                    data = zipped([("a.json", handle.read())], zipfile.ZIP_LZMA)
+                start = data.find(b"PK\x03\x04") + 30 + len("a.json")
+                properties, stream = bytearray(data), bytearray(data)
+                properties[start + 4:start + 9] = b"\xff" * 5
+                stream[start + 40:start + 60] = b"\x00" * 20
+                cases.append((write("lzma1.zip", properties), "the zip cannot be read (a.json: LZMAError: "))
+                cases.append((write("lzma2.zip", stream), "the zip cannot be read (a.json: "))
             for path, reason in cases:
                 status, out, err = self.run_cli(path)
                 self.assertEqual((status, out), (2, ""), path)
                 self.assertTrue(err.startswith("error: ") and reason in err, err)
+
+    def test_exit_2_when_reading_a_zip_fails_in_any_other_way(self):
+        with unittest.mock.patch("zipfile.ZipFile.read", side_effect=MemoryError):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "coco.zip")
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.write(CLEAN_COCO, "coco.json")
+                status, out, err = self.run_cli(path)
+        self.assertEqual((status, out), (2, ""))
+        self.assertTrue(err.startswith("error: ") and "the zip cannot be read (coco.json: MemoryError)" in err, err)
+
+    def test_exit_2_when_a_file_is_given_twice_in_two_spellings(self):
+        other_spelling = os.path.join(FIXTURES, "synthetic", os.pardir, "synthetic", "clean_coco.json")
+        status, out, err = self.run_cli(CLEAN_COCO, other_spelling)
+        self.assertEqual((status, out), (2, ""))
+        self.assertTrue(err.startswith("error: ") and err.rstrip().endswith("given twice"), err)
+
+    def test_output_closed_early_keeps_the_exit_status(self):
+        # As when the report, about 290,000 bytes here, goes through head, which stops reading
+        # after a few lines, or to a program that exits before reading any of it.
+        with open(CLEAN_COCO, encoding="utf-8") as handle:
+            coco = json.load(handle)
+        coco["annotations"] = [dict(coco["annotations"][0], id=n, bbox=[10, 10, 0, 20]) for n in range(1, 3001)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "many.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(coco, handle)
+            for size in (200, 0):
+                with self.subTest(bytes_read=size):
+                    self.assertEqual(self.read_then_close(path, size), (size, 1, b""))
+
+    @staticmethod
+    def read_then_close(path, size):
+        """(bytes read, exit status, standard error) of a run on path whose output is closed
+        after size bytes. A run still going after 60 seconds is stopped, so that a hang fails
+        the test instead of holding up the suite; its status is then None."""
+        command = [sys.executable, "-B", "-m", "coco_audit", path]
+        process = subprocess.Popen(command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stopped = []
+
+        def stop():
+            stopped.append(True)
+            process.kill()
+
+        watchdog = threading.Timer(60, stop)
+        watchdog.start()
+        try:
+            head = process.stdout.read(size)
+            process.stdout.close()
+            err = process.stderr.read()
+            process.stderr.close()
+            status = process.wait()
+        finally:
+            watchdog.cancel()
+        return len(head), None if stopped else status, err
+
+    def test_failed_write_means_a_stopped_reader_only_on_a_pipe(self):
+        # On Windows, a write to a pipe whose reader exited before reading anything fails with
+        # EINVAL. The same error on a file is not a reader that stopped, and stays an error.
+        class Output:
+            def __init__(self, fd):
+                self.fd = fd
+
+            def write(self, text):
+                raise OSError(errno.EINVAL, "Invalid argument")
+
+            def flush(self):
+                pass
+
+            def fileno(self):
+                return self.fd
+
+        def run(fd):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(Output(fd)), contextlib.redirect_stderr(err):
+                return main([CVAT_COCO, "--datumaro", CVAT_DATUMARO]), err.getvalue()
+
+        read_end, write_end = os.pipe()
+        try:
+            self.assertEqual(run(write_end), (1, ""))
+        finally:
+            os.close(read_end)
+            os.close(write_end)
+        with tempfile.TemporaryFile() as handle:
+            status, err = run(handle.fileno())
+        self.assertEqual(status, 3)
+        self.assertIn("(OSError: [Errno 22] Invalid argument)", err)
 
     def test_exit_1_with_a_finding_for_a_number_too_large_to_use(self):
         with open(CLEAN_COCO, encoding="utf-8") as handle:
@@ -227,6 +380,46 @@ class CommandLine(unittest.TestCase):
             status, out, err = self.run_cli(CLEAN_COCO)
         self.assertEqual((status, out), (3, ""))
         self.assertTrue(err.startswith("error: coco-export-audit failed (RuntimeError: simulated bug)."), err)
+
+
+class ReadmeExamples(unittest.TestCase):
+    """The README's example runs give, byte for byte, the output and exit status it
+    shows. The portfolio's zips are rebuilt from the fixtures, under the same zip and
+    member names. Only the Roboflow zip holds other files, 5 images and 2 text files,
+    which the tool does not read and the rebuilt zip leaves out."""
+
+    PORTFOLIO = "../fish-annotation-portfolio/"
+    ZIPS = {
+        "CVAT exports/cvat_fish_run_2026-08-06_FINAL_COCO.zip": {"annotations/instances_default.json": CVAT_COCO},
+        "CVAT exports/cvat_fish_run_2026-08-06_FINAL_DATUMARO.zip": {"annotations/default.json": CVAT_DATUMARO},
+        "Roboflow export/aquaculture-fish-segmentation.v1i.coco-segmentation.zip": {
+            "train/_annotations.coco.json": ROBOFLOW[0],
+            "valid/_annotations.coco.json": ROBOFLOW[1],
+        },
+    }
+
+    def test_examples(self):
+        with open(os.path.join(REPO, "README.md"), encoding="utf-8") as handle:
+            blocks = re.findall(r"^```text\n(.*?)^```$", handle.read(), flags=re.M | re.S)
+        examples = [block.splitlines() for block in blocks if block.startswith("$ python -m coco_audit ")]
+        self.assertEqual(len(examples), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, members in self.ZIPS.items():
+                path = os.path.join(tmp, *name.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with zipfile.ZipFile(path, "w") as archive:
+                    for member, source in members.items():
+                        archive.write(source, member)
+            for lines in examples:
+                end = lines.index("$ echo $?")
+                args = shlex.split(lines[0][len("$ python -m coco_audit "):])
+                args = [os.path.join(tmp, arg[len(self.PORTFOLIO):]) if arg.startswith(self.PORTFOLIO) else arg
+                        for arg in args]
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    status = main(args)
+                self.assertEqual(out.getvalue(), "\n".join(lines[1:end]) + "\n", lines[0])
+                self.assertEqual((status, err.getvalue()), (int(lines[end + 1]), ""), lines[0])
 
 
 if __name__ == "__main__":

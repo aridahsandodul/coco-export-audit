@@ -55,6 +55,23 @@ class RunLengthEncoding(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_counts("P")
 
+    def test_reads_every_run_of_a_mask_small_enough_to_check(self):
+        # A mask of 2**53 pixels is the largest checks.py decodes. A run that long takes 11
+        # characters, the most allowed, and so does the fourth value here, stored as the
+        # most negative difference two such runs can have, -2**53.
+        self.assertEqual(len(encode_counts([2 ** 53])), 11)
+        self.assertEqual(len(encode_counts([0, 2 ** 53, 0, 0])), 1 + 11 + 1 + 11)
+        for runs in ([2 ** 53], [0, 2 ** 53, 0, 0]):
+            self.assertEqual(decode_counts(encode_counts(runs)), runs)
+
+    def test_rejects_a_value_longer_than_11_characters(self):
+        # Without the limit, reading "Q" * 80000 + "0" takes about a third of a second,
+        # and four times as long for each doubling.
+        for text in (encode_counts([2 ** 54]), "Q" * 80000 + "0"):
+            with self.assertRaises(ValueError) as caught:
+                decode_counts(text)
+            self.assertIn("longer than 11 characters", str(caught.exception))
+
     def test_mask_runs_accepts_lists_and_strings_only(self):
         self.assertEqual(mask_runs([0, 3, 2]), [0, 3, 2])
         self.assertEqual(mask_runs(encode_counts([0, 3, 2])), [0, 3, 2])

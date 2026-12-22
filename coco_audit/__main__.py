@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import os
+import stat
 import sys
 from typing import Dict, List, Optional, Sequence
 
@@ -44,6 +47,37 @@ def _parser() -> argparse.ArgumentParser:
 def _line(finding: Finding, numbers: Dict[str, str]) -> str:
     where = f"{numbers.get(finding.part, finding.part)} {finding.record}" if finding.part else finding.record
     return f"{finding.severity.upper():<8} {finding.code:<20} {where}: {finding.message}"
+
+
+def _write(text: str) -> None:
+    """Print the report. When whatever reads it stops early, as head does, the rest is
+    dropped without an error, so the exit status stays the one for the whole report."""
+    try:
+        print(text, flush=True)
+    except OSError as exc:
+        if not _reader_stopped(exc):
+            raise
+        # Python flushes the output again as it exits: send that to the null device.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except (OSError, ValueError):  # an output with no file descriptor
+            pass
+
+
+def _reader_stopped(exc: OSError) -> bool:
+    """Whether a failed write of the report means that whatever reads it stopped reading.
+    A write to a pipe whose reader has gone fails with a broken pipe or, on Windows when
+    the reader exited before reading anything, with EINVAL."""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if exc.errno != errno.EINVAL:
+        return False
+    try:
+        return stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
+    except (OSError, ValueError):  # an output with no file descriptor
+        return False
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -107,7 +141,7 @@ def _run(argv: Optional[Sequence[str]]) -> int:
     if hidden:
         summary_line += f" {plural(hidden, 'finding')} left out by --ignore."
     lines += ([""] if shown else []) + [summary_line]
-    print("\n".join(lines))
+    _write("\n".join(lines))
     return EXIT_FINDINGS if shown else EXIT_CLEAN
 
 

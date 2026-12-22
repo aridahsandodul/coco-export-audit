@@ -7,8 +7,14 @@ export (train, valid, test) is one delivery.
 A record with a defect is reported once for that defect and keeps every check
 that does not need what it lacks: an annotation with a bad category is still
 checked against its image, and one with a repeated id is still checked at all.
-A finding never rests on a record that another finding already reports as
-unusable.
+An id written as a whole number with a decimal point, such as 1.0, is reported
+as a bad value and otherwise read as that number.
+
+One defect can still lead to a second finding that is true as it is worded. A
+boolean is never read as an id, so an image whose id is true declares no image,
+and an annotation whose category_id is true uses no category. A section that is
+missing or is not a list declares nothing, so every reference into it is a
+bad-reference.
 """
 from __future__ import annotations
 
@@ -41,7 +47,7 @@ CODES: Dict[str, Tuple[str, str]] = {
     "duplicate-id": (DEFECT, "two records of the same kind share an id"),
     "duplicate-file-name": (DEFECT, "two image records share a file name, in one file or across split files"),
     "bad-reference": (DEFECT, "an annotation points to an image or category that no record declares"),
-    "box-size": (DEFECT, "a box has zero or negative width or height"),
+    "box-size": (DEFECT, "a box with no polygon or mask has zero or negative width or height"),
     "box-bounds": (DEFECT, "a box reaches outside its image"),
     "polygon-points": (
         DEFECT,
@@ -110,7 +116,8 @@ class Finding:
 
 @dataclass
 class Section:
-    """The records of one section of a file that are objects, with their ids."""
+    """The records of one section of a file that are objects, with their ids as
+    read_id reads them."""
 
     records: List[Tuple[int, dict]] = field(default_factory=list)  # (position in the section, record)
     by_id: Dict[Any, dict] = field(default_factory=dict)  # id -> record, for ids only one record uses
@@ -144,6 +151,17 @@ def plural(n: int, word: str, many: Optional[str] = None) -> str:
 def is_id(value: object) -> bool:
     """An integer or a string. Booleans are not ids."""
     return (isinstance(value, int) and not isinstance(value, bool)) or isinstance(value, str)
+
+
+def read_id(value: object) -> Any:
+    """The id a value stands for: an integer or a string as it is, and a whole number
+    written with a decimal point, such as 1.0, as that integer. None for anything
+    else, booleans included."""
+    if is_id(value):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
 
 
 def annotation_kind(ann: dict) -> str:
@@ -223,6 +241,18 @@ def _is_number(value: object) -> bool:
         return math.isfinite(value)
     except OverflowError:  # an integer too large to be a float
         return False
+
+
+def _is_size(value: object) -> bool:
+    """A positive whole number, such as 640 or 640.0."""
+    return _is_number(value) and value > 0 and float(value).is_integer()
+
+
+def _bad_id(key: str, value: object) -> str:
+    """The message for an id that is not an integer or a string, saying what it is read as."""
+    text = f"{key} {_shown(value)} is not an integer or a string"
+    read = read_id(value)
+    return text if read is None else f"{text}; it is read as {read}"
 
 
 def _has_keypoints(ann: dict) -> bool:
@@ -320,8 +350,9 @@ def _scan(section: str, data: dict, add: Add) -> Section:
     for position, record in enumerate(value):
         if isinstance(record, dict):
             scanned.records.append((position, record))
-            if is_id(record.get("id")):
-                uses[record["id"]] += 1
+            record_id = read_id(record.get("id"))
+            if record_id is not None:
+                uses[record_id] += 1
         else:
             add("bad-value", f"{section}[{position}]", f"is {_json_type(record)}, not an object")
     scanned.repeated = {record_id for record_id, n in uses.items() if n > 1}
@@ -331,14 +362,16 @@ def _scan(section: str, data: dict, add: Add) -> Section:
         missing = [key for key in REQUIRED[section] if key not in record]
         if missing:
             add("missing-key", label, "no " + ", ".join(f"'{key}'" for key in missing))
-        record_id = record.get("id")
-        if "id" in record and not is_id(record_id):
-            add("bad-value", label, f"id {_shown(record_id)} is not an integer or a string")
-        elif record_id in scanned.repeated:
+        if "id" in record and not is_id(record["id"]):
+            add("bad-value", label, _bad_id("id", record["id"]))
+        record_id = read_id(record.get("id"))
+        if record_id is None:
+            continue
+        if record_id in scanned.repeated:
             if record_id in earlier:
                 add("duplicate-id", label, f"an earlier {SINGULAR[section]} in this file has the same id")
             earlier.add(record_id)
-        elif is_id(record_id):
+        else:
             scanned.by_id[record_id] = record
     return scanned
 
@@ -355,17 +388,15 @@ def _index(part: Part, add: Add) -> Index:
         label = _label("images", position, image, index.images.repeated)
         if "file_name" in image and not isinstance(image["file_name"], str):
             add("bad-value", label, f"file_name {_shown(image['file_name'])} is not a string")
-        if "width" in image and "height" in image:
-            width, height = image["width"], image["height"]
-            if _is_number(width) and _is_number(height) and width > 0 and height > 0:
-                if is_id(image.get("id")) and image["id"] in index.images.by_id:
-                    index.sizes[image["id"]] = (float(width), float(height))
-            else:
-                add(
-                    "bad-value",
-                    label,
-                    f"width {_shown(width)} and height {_shown(height)} are not both positive numbers",
-                )
+        bad = [key for key in ("width", "height") if key in image and not _is_size(image[key])]
+        if bad:
+            values = " and ".join(f"{key} {_shown(image[key])}" for key in bad)
+            what = "is not a positive whole number" if len(bad) == 1 else "are not positive whole numbers"
+            add("bad-value", label, f"{values} {what}")
+        elif "width" in image and "height" in image:
+            image_id = read_id(image.get("id"))
+            if image_id in index.images.by_id:
+                index.sizes[image_id] = (float(image["width"]), float(image["height"]))
 
     index.categories = _scan("categories", data, add)
     for position, category in index.categories.records:
@@ -376,9 +407,10 @@ def _index(part: Part, add: Add) -> Index:
     index.annotations = _scan("annotations", data, add)
     for position, ann in index.annotations.records:
         # A category counts as used when any annotation record names it, even a record
-        # that fails another check; otherwise one bad record makes its category look unused.
-        category_id = ann.get("category_id")
-        if is_id(category_id) and category_id in index.categories.by_id:
+        # that fails another check, or one whose category id two categories share;
+        # otherwise one bad record makes its category look unused.
+        category_id = read_id(ann.get("category_id"))
+        if index.categories.declares(category_id):
             index.used_categories.add(category_id)
         label = _label("annotations", position, ann, index.annotations.repeated)
         for key, section, kind in (
@@ -389,8 +421,9 @@ def _index(part: Part, add: Add) -> Index:
                 continue  # reported as a missing key
             target = ann[key]
             if not is_id(target):
-                add("bad-value", label, f"{key} {_shown(target)} is not an integer or a string")
-            elif not section.declares(target):
+                add("bad-value", label, _bad_id(key, target))
+            target_id = read_id(target)
+            if target_id is not None and not section.declares(target_id):
                 add("bad-reference", label, f"{key} {_shown(target)}: no {kind} has that id")
     return index
 
@@ -440,9 +473,8 @@ def _check_geometry(index: Index, add: Add) -> None:
         label = _label("annotations", position, ann, index.annotations.repeated)
         bbox = _usable_box(ann, label, add)
         area = _usable_area(ann, label, add)
-        image_id = ann.get("image_id")
         # None when the image is undeclared, repeated or has an unusable size: each is reported already.
-        size = index.sizes.get(image_id) if is_id(image_id) else None
+        size = index.sizes.get(read_id(ann.get("image_id")))
         seg = ann.get("segmentation")
         if isinstance(seg, dict):
             _check_mask(seg, bbox, area, size, label, add)
@@ -502,9 +534,8 @@ def _check_polygon(
                 add("polygon-points", label, f"{where} has zero area")
             else:
                 usable.append(coordinates)
-    if len(usable) < len(parts):
-        return
 
+    # Each part that can be read is checked against the image, even when another part cannot.
     if size is not None:
         width, height = size
         points = [(part[i], part[i + 1]) for part in usable for i in range(0, len(part), 2)]
@@ -517,6 +548,8 @@ def _check_polygon(
                 f"{len(outside)} of {len(points)} points lie outside the {_num(width)}x{_num(height)} image, "
                 f"the first at ({_num(px)}, {_num(py)})",
             )
+    if len(usable) < len(parts):
+        return  # the box and the area describe every part
     if bbox is not None:
         extent = polygon_extent(usable)
         if _off(bbox, extent):
@@ -545,7 +578,11 @@ def _check_mask(
         add("mask-rle", label, f"RLE size {_shown(shape)} is not [height, width]")
         return
     mask_height, mask_width = shape
-    if size is not None and (mask_width, mask_height) != size:
+    # A mask of another size than its image is still read at its own size: its runs and
+    # its pixel count are the same whichever size is right, but where its pixels lie is
+    # not, so its box is not checked.
+    other_size = size is not None and (mask_width, mask_height) != size
+    if other_size:
         width, height = size
         add(
             "mask-rle",
@@ -553,7 +590,6 @@ def _check_mask(
             f"mask is {_count(mask_width)}x{_count(mask_height)} (RLE size is [height, width]), "
             f"image is {_num(width)}x{_num(height)}",
         )
-        return
     total = mask_width * mask_height
     if total > MAX_MASK_PIXELS:
         add("mask-rle", label, f"a {_count(mask_width)}x{_count(mask_height)} mask is too large to check")
@@ -574,7 +610,7 @@ def _check_mask(
     if extent is None:
         add("mask-rle", label, "the mask has no foreground pixels")
         return
-    if bbox is not None and _off(bbox, extent):
+    if bbox is not None and not other_size and _off(bbox, extent):
         add("bbox-mismatch", label, f"stored box {_box(bbox)}, mask extent {_box(extent)}")
     if area is not None:
         pixels = mask_pixels(runs)
@@ -611,15 +647,21 @@ def _check_export(indexes: List[Index]) -> List[Finding]:
             )
 
     # A category is its name and its id: in a split export each file declares the
-    # same list, and one file can declare two ids under one name.
+    # same list, and one file can declare two ids under one name. One whose id two
+    # categories of its file share is not reported, but counts as used when an
+    # annotation of that file names the id.
     declared: Dict[Tuple[Optional[str], Any], List[str]] = {}
     used: Set[Tuple[Optional[str], Any]] = set()
     for index in indexes:
-        for category_id, category in index.categories.by_id.items():
+        for _, category in index.categories.records:
+            category_id = read_id(category.get("id"))
+            if category_id is None:
+                continue
             name = None  # a category with no name is reported as a missing key
             if "name" in category:
                 name = category["name"] if isinstance(category["name"], str) else _shown(category["name"])
-            declared.setdefault((name, category_id), []).append(index.part)
+            if category_id in index.categories.by_id:
+                declared.setdefault((name, category_id), []).append(index.part)
             if category_id in index.used_categories:
                 used.add((name, category_id))
     for (name, category_id), in_parts in declared.items():

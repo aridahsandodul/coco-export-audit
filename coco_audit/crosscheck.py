@@ -7,6 +7,8 @@ lost or added records; this check cannot tell which.
 
 A COCO record too damaged to place or label is not guessed at. The image it
 belongs to is left out of the comparison, and the summary says which and why.
+So are COCO images that have the same name without folder or extension, since
+which of them a Datumaro item is cannot be told.
 """
 from __future__ import annotations
 
@@ -15,7 +17,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .checks import Finding, Index, annotation_kind, is_id, original_name, plural
+from .checks import Finding, Index, annotation_kind, original_name, plural, read_id
 from .load import Part
 
 # Datumaro annotation types, as the COCO kind each corresponds to.
@@ -61,17 +63,25 @@ def _matching_stem(image: dict, name: str, datumaro_stems: Set[str]) -> str:
     return stem
 
 
-def _label(index: Index, category_id: object) -> Optional[str]:
-    """The name of a declared category with a string name and an id no other category uses."""
-    if not is_id(category_id):
-        return None
+def _label(index: Index, category_id: object) -> Tuple[Optional[str], str]:
+    """The name of the category an annotation names, or None and why it cannot be told."""
+    category_id = read_id(category_id)
+    if category_id is None:
+        return None, "an annotation has no usable category_id"
+    if category_id in index.categories.repeated:
+        return None, "two or more categories use an annotation's category id"
     category = index.categories.by_id.get(category_id)
-    name = category.get("name") if category is not None else None
-    return name if isinstance(name, str) else None
+    if category is None:
+        return None, "an annotation's category is not declared"
+    name = category.get("name")
+    if not isinstance(name, str):
+        return None, "an annotation's category has no usable name"
+    return name, ""
 
 
 def coco_side(indexes: Sequence[Index], datumaro_stems: Set[str]) -> CocoSide:
     side = CocoSide()
+    images_named: Counter = Counter()  # stem -> COCO image records with that name
     for index in indexes:
         stem_of: Dict[object, str] = {}
         for _, image in index.images.records:
@@ -81,29 +91,33 @@ def coco_side(indexes: Sequence[Index], datumaro_stems: Set[str]) -> CocoSide:
                 continue
             stem = _matching_stem(image, name, datumaro_stems)
             side.stems.add(stem)
-            image_id = image.get("id")
-            if is_id(image_id) and image_id in index.images.by_id:
-                stem_of[image_id] = stem
-            elif is_id(image_id):
-                side.not_compared.setdefault(stem, "another image record has the same id")
-            else:
+            images_named[stem] += 1
+            image_id = read_id(image.get("id"))
+            if image_id is None:
                 side.not_compared.setdefault(stem, "its image record has no usable id")
+            elif image_id in index.images.by_id:
+                stem_of[image_id] = stem
+            else:
+                side.not_compared.setdefault(stem, "another image record has the same id")
         for _, ann in index.annotations.records:
-            image_id = ann.get("image_id")
-            if is_id(image_id) and image_id in index.images.repeated:
+            image_id = read_id(ann.get("image_id"))
+            if image_id in index.images.repeated:
                 continue  # the images that share this id are not compared
-            stem = stem_of.get(image_id) if is_id(image_id) else None
+            stem = stem_of.get(image_id)
             if stem is None:
                 side.unplaced += 1
                 continue
-            label = _label(index, ann.get("category_id"))
+            label, why = _label(index, ann.get("category_id"))
             kind = annotation_kind(ann)
             if label is None:
-                side.not_compared.setdefault(stem, "an annotation's category cannot be named")
+                side.not_compared.setdefault(stem, why)
             elif kind == "other":
                 side.not_compared.setdefault(stem, "an annotation's segmentation cannot be read")
             else:
                 side.counts[(stem, label, kind)] += 1
+    for stem, n in images_named.items():
+        if n > 1:
+            side.not_compared[stem] = f"{n} COCO images have this name without folder or extension"
     return side
 
 

@@ -14,6 +14,13 @@ from typing import List, Optional, Sequence, Tuple
 
 Box = Tuple[float, float, float, float]
 
+# The most characters one value of compressed counts may take. 11 hold any value
+# from -2**54 to 2**54 - 1: every run of a mask of up to 2**53 pixels, the largest
+# that checks.py decodes, and every difference between two such runs. Reading a
+# value takes time that grows with the square of its length, so without this
+# limit a crafted string could take minutes.
+MAX_VALUE_LENGTH = 11
+
 
 def polygon_area(flat: Sequence[float]) -> float:
     """Area of a polygon given as [x0, y0, x1, y1, ...], by the shoelace formula."""
@@ -49,17 +56,24 @@ def decode_counts(text: str) -> List[int]:
     as a character offset by 48. Bit 0x20 of a group means another group
     follows; bit 0x10 of the last group is the sign. From the fourth value
     on, each value is stored as its difference from the value two places
-    earlier. Raises ValueError on malformed input.
+    earlier. Raises ValueError on malformed input, and on a value longer
+    than MAX_VALUE_LENGTH characters.
     """
     counts: List[int] = []
     pos = 0
     while pos < len(text):
+        start = pos
         value = 0
         shift = 0
         more = True
         while more:
             if pos >= len(text):
                 raise ValueError("the counts string ends in the middle of a value")
+            if pos - start == MAX_VALUE_LENGTH:
+                raise ValueError(
+                    f"the value at position {start} is longer than {MAX_VALUE_LENGTH} characters, "
+                    "the most any run of a mask small enough to check needs"
+                )
             group = ord(text[pos]) - 48
             if not 0 <= group <= 63:
                 raise ValueError(f"character {text[pos]!r} at position {pos} is not an RLE character")
