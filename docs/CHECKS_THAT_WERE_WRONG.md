@@ -54,7 +54,7 @@
 
 **How it was caught:** the review named the gaps from reading the code. A mutation run confirmed them: each changed copy was made in a scratch folder and the full suite run against it.
 
-**The fix:** a test for each of the fifteen, and each threshold is now tested on both sides of its edge. The mutation run was repeated on the fixed code with 38 changed copies: the fifteen, rewritten for the new code; one that reads an unusable image size as 0x0; and 22 that each undo one fix made after the review. Every copy fails at least one of the 104 tests. The mutation script is not in this repository.
+**The fix:** a test for each of the fifteen, and each threshold is now tested on both sides of its edge. The mutation run was repeated on the fixed code with 38 changed copies: the fifteen, rewritten for the new code; one that reads an unusable image size as 0x0; and 22 that each undo one fix made after the review. Every copy fails at least one of the 104 tests. The script is [tools/mutants.py](../tools/mutants.py), so the run can be repeated.
 
 **The general shape:** a test suite that has never failed against a broken version of the code has not been shown to test anything.
 

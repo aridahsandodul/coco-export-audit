@@ -162,6 +162,7 @@ python -m unittest -v
 - **Both ways, on hand-made data** (`tests/test_checks.py`): a clean two-image export must produce no findings. Each test changes one thing and expects exactly the findings that change should cause. Some change two things, to check that one defect neither hides nor invents another. Each tolerance is tested on both sides of its edge.
 - **Known answers, on real data** (`tests/test_known_answers.py`): the defects in the table above, plus a count of everything reported, so a new false finding fails too.
 - **The command line** (`tests/test_known_answers.py`): each exit status, including inputs that cannot be read (nesting too deep to parse, an integer of 5,000 digits, a damaged zip) and a number too large to use.
+- **The tests against broken versions of the code** (`tools/mutants.py`): makes 38 copies of the code, each with one deliberate bug, and runs the tests against each. Every copy must fail at least one test. Run it with `python tools/mutants.py`; it took 27 seconds on the machine it was written on, and it leaves nothing behind.
 - **The mask decoder against real data** (`tests/test_geometry.py`): CVAT's Datumaro export stores its 3 masks as compressed strings and its COCO export stores them as plain runs. Both must decode to the same runs.
 
 Where each fixture came from, byte for byte, is in [tests/fixtures/README.md](tests/fixtures/README.md).
