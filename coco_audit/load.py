@@ -4,8 +4,20 @@ from __future__ import annotations
 import json
 import os
 import zipfile
+import zlib
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Sequence, Tuple
+
+# What reading a damaged, encrypted or unreadable zip can raise.
+ZIP_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    zlib.error,
+    EOFError,
+    NotImplementedError,
+    RuntimeError,
+    OSError,
+)
 
 
 class InputError(Exception):
@@ -37,6 +49,23 @@ def _parse(raw: bytes, name: str) -> object:
         return json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise InputError(f"{name}: not valid UTF-8 JSON ({exc})") from None
+    except RecursionError:
+        raise InputError(f"{name}: nested too deeply to read") from None
+    except ValueError as exc:  # valid JSON that Python will not read, such as an integer of over 4300 digits
+        raise InputError(f"{name}: cannot be read ({exc})") from None
+
+
+def _read_zip(path: str) -> List[Tuple[str, bytes]]:
+    """(member name, bytes) for each .json member of a zip, in name order."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return [
+                (member, archive.read(member))
+                for member in sorted(archive.namelist())
+                if member.lower().endswith(".json")
+            ]
+    except ZIP_ERRORS as exc:
+        raise InputError(f"{path}: the zip cannot be read ({exc})") from None
 
 
 def _documents(path: str) -> Iterator[Tuple[str, object]]:
@@ -44,14 +73,16 @@ def _documents(path: str) -> Iterator[Tuple[str, object]]:
     if not os.path.isfile(path):
         raise InputError(f"{path}: no such file")
     if zipfile.is_zipfile(path):
-        with zipfile.ZipFile(path) as archive:
-            for member in sorted(archive.namelist()):
-                if member.lower().endswith(".json"):
-                    name = f"{os.path.basename(path)}:{member}"
-                    yield name, _parse(archive.read(member), name)
+        for member, raw in _read_zip(path):
+            name = f"{os.path.basename(path)}:{member}"
+            yield name, _parse(raw, name)
     else:
-        with open(path, "rb") as handle:
-            yield path, _parse(handle.read(), path)
+        try:
+            with open(path, "rb") as handle:
+                raw = handle.read()
+        except OSError as exc:
+            raise InputError(f"{path}: cannot be read ({exc.strerror or exc})") from None
+        yield path, _parse(raw, path)
 
 
 def _check_distinct(paths: Sequence[str]) -> None:

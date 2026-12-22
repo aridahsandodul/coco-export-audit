@@ -8,9 +8,12 @@ the same files are the other half of the test.
 import contextlib
 import hashlib
 import io
+import json
 import os
+import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 from collections import Counter
 
@@ -134,8 +137,16 @@ class ZipInput(unittest.TestCase):
             from_files, _ = audit(load_coco(ROBOFLOW))
             self.assertEqual(sorted(map(key, from_zip)), sorted(map(key, from_files)))
 
+            def full(f):
+                return (f.code, f.record, f.message)
+
             findings, indexes = audit(load_coco([coco]))
-            cross, _ = crosscheck(indexes, load_datumaro(datumaro))
+            cross, summary = crosscheck(indexes, load_datumaro(datumaro))
+            file_findings, file_indexes = audit(load_coco([CVAT_COCO]))
+            file_cross, file_summary = crosscheck(file_indexes, load_datumaro(CVAT_DATUMARO))
+            self.assertEqual(sorted(map(full, findings)), sorted(map(full, file_findings)))
+            self.assertEqual(list(map(full, cross)), list(map(full, file_cross)))
+            self.assertEqual(summary, file_summary)
             self.assertEqual((len(findings), len(cross)), (6, 2))
 
 
@@ -173,6 +184,49 @@ class CommandLine(unittest.TestCase):
             status, out, err = self.run_cli(*args)
             self.assertEqual((status, out), (2, ""), args)
             self.assertTrue(err.startswith("error: "), err)
+
+    def test_exit_2_when_a_file_cannot_be_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def write(name, data):
+                path = os.path.join(tmp, name)
+                with open(path, "wb") as handle:
+                    handle.write(data)
+                return path
+
+            nested = write("nested.json", b'{"images": ' + b"[" * 100000 + b"]" * 100000 + b', "annotations": []}')
+            cases = [(nested, "nested too deeply to read")]
+            if hasattr(sys, "get_int_max_str_digits"):  # Pythons that refuse integers of over 4300 digits
+                long_number = write("long.json", b'{"images": [], "annotations": [], "info": ' + b"9" * 5000 + b"}")
+                cases.append((long_number, "cannot be read"))
+            stored = io.BytesIO()
+            with zipfile.ZipFile(stored, "w") as archive:
+                archive.writestr("a.json", '{"images": [], "annotations": [], "categories": []}')
+            broken_zip = write("broken.zip", stored.getvalue().replace(b'"categories"', b'"categorieZ"'))
+            cases.append((broken_zip, "the zip cannot be read"))
+            for path, reason in cases:
+                status, out, err = self.run_cli(path)
+                self.assertEqual((status, out), (2, ""), path)
+                self.assertTrue(err.startswith("error: ") and reason in err, err)
+
+    def test_exit_1_with_a_finding_for_a_number_too_large_to_use(self):
+        with open(CLEAN_COCO, encoding="utf-8") as handle:
+            coco = json.load(handle)
+        coco["images"][0]["width"] = 10 ** 400  # larger than any floating-point number
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "huge.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(coco, handle)
+            status, out, err = self.run_cli(path)
+        self.assertEqual((status, err), (1, ""))
+        self.assertIn("bad-value", out)
+        self.assertTrue(out.rstrip().endswith("1 finding: 1 defect, 0 warnings."), out)
+
+    def test_exit_3_when_the_tool_itself_fails(self):
+        with unittest.mock.patch("coco_audit.__main__.audit", side_effect=RuntimeError("simulated bug")):
+            status, out, err = self.run_cli(CLEAN_COCO)
+        self.assertEqual((status, out), (3, ""))
+        self.assertTrue(err.startswith("error: coco-export-audit failed (RuntimeError: simulated bug)."), err)
 
 
 if __name__ == "__main__":

@@ -97,25 +97,27 @@ $ echo $?
 
 | Code | Severity | Reports |
 |---|---|---|
-| `missing-key` | defect | A record, or the file, lacks a key this tool needs. Images: `id`, `file_name`, `width`, `height`. Annotations: `id`, `image_id`, `category_id`, `bbox`, `area`. Categories: `id`, `name`. |
-| `bad-value` | defect | An id, image size, file name, box, area or segmentation of the wrong type |
-| `duplicate-id` | defect | Two images, annotations or categories in one file share an id |
+| `missing-key` | defect | A record, or the file, lacks a key this tool needs. Images: `id`, `file_name`, `width`, `height`. Annotations: `id`, `image_id`, `category_id`, `bbox`, `area`. Categories: `id`, `name`. The record still gets every check that does not need the missing key. |
+| `bad-value` | defect | A section that is not a list, a record that is not an object, or an id, image size, file name, category name, box, area or segmentation of the wrong type. Also an impossible value: an image size that is not positive, a box value that is not a finite number, a negative area. |
+| `duplicate-id` | defect | Two images, annotations or categories in one file share an id. Checks that need to know which record the id means, such as an annotation's image bounds, skip that id. |
 | `duplicate-file-name` | defect | Two image records share a file name, in one file or across split files |
-| `bad-reference` | defect | An annotation points to an image or category that is not declared |
+| `bad-reference` | defect | An annotation points to an image or category that no record declares. A record with a defect of its own, such as a missing key, still declares its id. |
 | `box-size` | defect | A box with no polygon or mask has zero or negative width or height |
 | `box-bounds` | defect | A box with no polygon or mask reaches outside its image |
 | `polygon-points` | defect | A polygon is not a list of coordinate lists, or a part has fewer than 3 points, an odd number of coordinates, or zero area |
 | `polygon-bounds` | defect | A polygon point lies outside its image |
-| `mask-rle` | defect | A mask's size differs from its image's, its runs do not add up to its size, its counts cannot be decoded, or it has no pixels |
-| `bbox-mismatch` | defect | The stored box is more than 1 pixel off the extent of its polygon or mask |
-| `area-mismatch` | defect | The stored area does not match the box, polygon or mask (see Tolerances), and says so when the stored value is the box's area |
-| `unused-category` | warning | A category is declared but no annotation names it; in a split export, in none of the files |
+| `mask-rle` | defect | A mask's size differs from its image's, its runs do not add up to its size, its counts cannot be decoded, it has no pixels, or it is too large to count exactly |
+| `bbox-mismatch` | defect | An edge of the stored box is more than 1 pixel from the same edge of its polygon or mask |
+| `area-mismatch` | defect | The stored area is zero or does not match the box, polygon or mask (see Tolerances), and says so when the stored value is the box's area |
+| `unused-category` | warning | A category is declared but no annotation names it; in a split export, in none of the files. A category is its id and its name together, so an unused id that shares a used category's name is reported too. |
 | `renamed-file` | warning | A file name follows a known exporter renaming pattern. There is one so far, Roboflow's, seen in one export |
 | `split-export` | warning | The export is spread over several files, with each file's counts |
 | `crosscheck-image` | defect | With `--datumaro`: an image is in one export but not the other |
 | `crosscheck-count` | defect | With `--datumaro`: an image has a different number of annotations of one label and type in the two exports |
 
-The cross-check matches images by file name, without folder or extension. Datumaro `bbox`, `polygon` and `mask` annotations match COCO boxes, polygons and masks; Datumaro `points` and `skeleton` match COCO annotations with keypoints. **When the counts differ, one export lost or added records, and the check cannot tell you which.**
+The cross-check matches images by file name, without folder or extension; a file renamed by an exporter also matches its original name. Datumaro `bbox`, `polygon` and `mask` annotations match COCO boxes, polygons and masks; Datumaro `points` and `skeleton` match COCO annotations with keypoints. **When the counts differ, one export lost or added records, and the check cannot tell you which.**
+
+The cross-check does not guess at a COCO record it cannot read. An image is left out of the comparison when one of its annotations has a category with no usable name, or when another image record has the same id; the summary line names each image left out and why. Annotations that cannot be placed on any image are counted in the summary line, and a count finding they could explain says so.
 
 ---
 
@@ -126,8 +128,12 @@ Each threshold is written down with the measurement behind it. A threshold nobod
 - **Polygon area:** the stored area may differ from the exact (shoelace) area by a band half a pixel wide along the outline, plus one pixel: `0.5 x outline length + 1`. That is the scale of the change when a shape is drawn onto whole pixels. **The 14 CVAT polygons use at most 5.6% of this allowance. The 10 Roboflow polygons miss by 12 to 425 times the allowance.**
 - **Box area,** for a box with no polygon or mask: width x height, with the same allowance along the box's outline.
 - **Mask area:** the decoded pixel count, within 1 pixel. The 3 CVAT masks match exactly.
-- **Box against shape:** 1 pixel. All 31 polygon and mask boxes in the two exports match their shapes within 0.005 pixels.
+- **Zero area** is an `area-mismatch` for any box, polygon or mask, whatever the allowance. A small shape needs this: a 2x2 box has an allowance of 5, more than its area of 4.
+- **Box against shape:** 1 pixel at each edge. All 31 polygon and mask boxes in the two exports match their shapes within 0.006 pixels at every edge.
 - **Image bounds:** 0.001 pixels, for floating-point rounding.
+- **Keypoint annotations:** the stored area is not compared with the box. A negative area is still a `bad-value`.
+
+**A known limit: long, thin shapes.** The allowance grows with the outline, so for a long, thin shape it can be larger than the shape's own area. A 100x2 triangle has an area of 100 and an allowance of about 102, so a stored area of 200, the width x height of its box, passes. A test holds this limit as it is, so this note and the code change together.
 
 ---
 
@@ -141,7 +147,7 @@ python -m coco_audit EXPORT [EXPORT ...] [--datumaro PATH] [--ignore CODES]
 - `--datumaro PATH`: a Datumaro JSON file or zip of the same task, to cross-check the counts.
 - `--ignore CODES`: codes to leave out, separated by commas. For example, `--ignore split-export` for an export split on purpose.
 
-**Exit status is 0 when nothing is found, 1 when something is, and 2 when an input cannot be read**, so it drops into a pre-delivery script.
+**Exit status is 0 when nothing is found, 1 when something is, 2 when an input cannot be read, and 3 when the tool itself fails**, so it drops into a pre-delivery script. An error raised while the tool runs exits 3, not 1, so it cannot be read as findings about the export.
 
 Requires Python 3.9 or newer. Run it from this folder; there is nothing to install.
 
@@ -153,8 +159,9 @@ Requires Python 3.9 or newer. Run it from this folder; there is nothing to insta
 python -m unittest -v
 ```
 
-- **Both ways, on hand-made data** (`tests/test_checks.py`): a clean two-image export must produce no findings. Each test changes one thing and expects exactly the finding that change should cause. Tolerances are tested at their edges.
+- **Both ways, on hand-made data** (`tests/test_checks.py`): a clean two-image export must produce no findings. Each test changes one thing and expects exactly the findings that change should cause. Some change two things, to check that one defect neither hides nor invents another. Each tolerance is tested on both sides of its edge.
 - **Known answers, on real data** (`tests/test_known_answers.py`): the defects in the table above, plus a count of everything reported, so a new false finding fails too.
+- **The command line** (`tests/test_known_answers.py`): each exit status, including inputs that cannot be read (nesting too deep to parse, an integer of 5,000 digits, a damaged zip) and a number too large to use.
 - **The mask decoder against real data** (`tests/test_geometry.py`): CVAT's Datumaro export stores its 3 masks as compressed strings and its COCO export stores them as plain runs. Both must decode to the same runs.
 
 Where each fixture came from, byte for byte, is in [tests/fixtures/README.md](tests/fixtures/README.md).
@@ -171,7 +178,7 @@ Where each fixture came from, byte for byte, is in [tests/fixtures/README.md](te
 
 - **Not an accuracy measure.** It checks whether an export is internally consistent and complete. **Whether the right label was applied is a question about the data, and nothing here can answer it.**
 - **Not a verdict on which export is right.** The cross-check reports where two exports disagree.
-- **Not finished.** Not checked yet: `iscrowd`; near-duplicate masks (frame `09_segmentation` in the portfolio holds a manual and an assisted mask of the same fish on purpose); keypoint records themselves, against their category's keypoint names; attributes; mask pixels across the two exports; text files in a package; category lists that differ between split files; formats other than COCO and Datumaro.
+- **Not finished.** Not checked yet: `iscrowd`; near-duplicate masks (frame `09_segmentation` in the portfolio holds a manual and an assisted mask of the same fish on purpose); keypoint records themselves, against their category's keypoint names, and their stored area beyond its sign; attributes; mask pixels across the two exports; text files in a package; category lists that differ between split files; formats other than COCO and Datumaro.
 
 [annotation-export-qa](https://github.com/aridahsandodul/annotation-export-qa) covers Label Studio exports, audio coverage and CVAT video tracks.
 

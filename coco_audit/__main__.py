@@ -10,7 +10,7 @@ from .checks import CODES, DEFECT, Finding, audit, describe, plural
 from .crosscheck import crosscheck, describe_datumaro
 from .load import InputError, load_coco, load_datumaro
 
-EXIT_CLEAN, EXIT_FINDINGS, EXIT_ERROR = 0, 1, 2
+EXIT_CLEAN, EXIT_FINDINGS, EXIT_ERROR, EXIT_INTERNAL = 0, 1, 2, 3
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -20,7 +20,10 @@ def _parser() -> argparse.ArgumentParser:
             "Audit a COCO annotation export: one JSON file, several split files, or a zip. "
             "All inputs are read as one export."
         ),
-        epilog="Exit status: 0 no findings, 1 findings, 2 an input could not be read.",
+        epilog=(
+            "Exit status: 0 no findings, 1 findings, 2 an input could not be read, "
+            "3 this tool failed (a bug, not a finding)."
+        ),
     )
     parser.add_argument("exports", nargs="+", metavar="EXPORT", help="COCO JSON file or zip")
     parser.add_argument(
@@ -44,6 +47,20 @@ def _line(finding: Finding, numbers: Dict[str, str]) -> str:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the audit. An error raised while it runs exits 3, not 1, so that it
+    cannot be read as findings about the export."""
+    try:
+        return _run(argv)
+    except Exception as exc:  # any failure here is a bug in this tool
+        print(
+            f"error: coco-export-audit failed ({type(exc).__name__}: {exc}). "
+            "This is a bug in the tool, not a finding about the export.",
+            file=sys.stderr,
+        )
+        return EXIT_INTERNAL
+
+
+def _run(argv: Optional[Sequence[str]]) -> int:
     args = _parser().parse_args(argv)
     ignore = {code.strip() for code in args.ignore.split(",") if code.strip()}
     unknown = sorted(ignore - set(CODES))
