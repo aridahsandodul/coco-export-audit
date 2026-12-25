@@ -4,6 +4,8 @@
 
 Annotation quality is usually judged inside the annotation tool. This tool reads the exported file instead, since that's what a downstream team receives. It uses only Python's standard library, so there's nothing to install.
 
+Built with an AI coding agent (Claude); I directed and edited the code.
+
 ---
 
 ## What it found in 2 real exports
